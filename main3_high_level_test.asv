@@ -1,0 +1,90 @@
+%% ===== NEW: choose your dataset name (matches your two-file naming) =====
+datasetName = 'mydatasets/un_gesture';   % e.g., 'mydatasets/un_gesture'
+k_num = 30;
+ratio = 0.7;
+
+%% Input the data and labels (two files: *_data.txt / *_label.txt)
+dataFile  = [datasetName '_data.txt'];
+labelFile = [datasetName '_label.txt'];
+assert(isfile(dataFile),  'Data file not found: %s', dataFile);
+assert(isfile(labelFile), 'Label file not found: %s', labelFile);
+
+X = readmatrix(dataFile);         % n x d
+label = readmatrix(labelFile);    % n x 1
+label = label(:);
+[n, d] = size(X);
+assert(numel(label)==n, 'Label length (%d) != n (%d).', numel(label), n);
+
+% 数值清洗（避免 NaN/Inf 导致后续报错）
+X = double(X);
+bad = any(~isfinite(X),2) | ~isfinite(label);
+if any(bad)
+    X(bad,:) = []; label(bad) = [];
+    [n,d] = size(X);
+    assert(n>k_num, 'Samples after cleaning are too few.');
+end
+
+%% Normalize data and UMAP embedding (If you input high-dimensional data)
+% ——严格按照你注释的含义：高维时先做 0-1 归一化，再用 UMAP 压到 2D，然后 CDC 用 2D 的 X 来跑——
+if d > 2
+    % 逐列 Min-Max 归一化（与你注释一致）
+    for i = 1:d
+        rng_ = max(X(:,i)) - min(X(:,i));
+        if rng_ > 0
+            X(:,i) = (X(:,i) - min(X(:,i))) / rng_;
+        end
+    end
+    % UMAP to 2D；若 UMAP 不可用，则自动退回 PCA(2D)
+    try
+        addpath UMAP/umap
+        % 参数与注释一致
+        [X2, ~, ~, ~] = run_umap(X, 'n_components', 2, 'min_dist', 0.1, 'n_neighbors', 20);
+        X = X2; d = 2;
+    catch ME
+        warning('UMAP not available (%s). Fallback to PCA(2D).', ME.message);
+        X = pca(X, 'NumComponents', 2);  % 仅用于匹配"高维→2D再CDC"的注释逻辑
+        d = 2;
+    end
+end
+
+% … 上面数据读取、清洗、降维之后 …
+n = size(X,1);
+
+% k 边界保护：最多 n-1；至少 1
+if k_num >= n
+    warning('k_num=%d >= n=%d，自动改为 n-1。', k_num, n);
+    k_num = max(1, n-1);
+elseif k_num < 1
+    k_num = 1;
+end
+%% Perform CDC algorithm
+t0 = tic;
+cluster = CDC(X, k_num, ratio);    % 此时 d==2（高维情况），或原始 d==2
+elapsed = toc(t0);
+
+%% Evaluate the clustering accuracy and plot the result
+addpath ClusterEvaluation
+% --- 确保 cluster 是在 CPU 上、列向量、与 label 等长 ---
+if isa(cluster,'gpuArray'), cluster = gather(cluster); end
+cluster = double(cluster(:));
+label   = double(label(:));
+
+assert(numel(cluster)==numel(label), ...
+    'ClustEval inputs length mismatch: label=%d, cluster=%d. 确认传给 CDC 的数据行数与 label 一致，且 CDC 返回为 n×1 向量。', ...
+    numel(label), numel(cluster));
+
+[Accuracy, NMI, ARI, Fscore, JI, RI, AMI] = ClustEval(label, cluster);
+
+% 画图：plotcluster 通常只支持二维；若不是 2D 就不画（避免报错）
+if size(X,2) == 2
+    try
+        plotcluster(X, cluster);
+    catch
+        warning('plotcluster failed, skipped plotting.');
+    end
+else
+    warning('X is not 2D; skip plotting to avoid errors.');
+end
+
+fprintf('time = %.6fs | Accuracy = %.4f | NMI = %.4f | AMI = %.4f | ARI = %.4f | F-score = %.4f | JI = %.4f | RI = %.4f\n', ...
+    elapsed, Accuracy, NMI, AMI, ARI, Fscore, JI, RI);
